@@ -418,7 +418,7 @@
                   class="absolute top-2 right-2 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shadow-sm cursor-pointer">
                   Copy Apps Script Code
                 </button>
-                <pre id="apps-script-code" class="p-3 pt-9 rounded-xl bg-[#F5F5F7] dark:bg-[#000000] font-mono text-[11px] overflow-x-auto leading-normal text-[#1D1D1F] dark:text-[#E5E5EA]">var KEYS = ['id','ts','inspector','product','style','date','section','process','operator','machine','pairs','serial_start','serial_end','dl','dr','serial_defects','comments'];
+                <pre id="apps-script-code" class="p-3 pt-9 rounded-xl bg-[#F5F5F7] dark:bg-[#000000] font-mono text-[11px] overflow-x-auto leading-normal text-[#1D1D1F] dark:text-[#E5E5EA]">var KEYS = ['id','ts','inspector','product','size','style','date','section','process','operator','machine','pairs','serial_start','serial_end','dl','dr','serial_defects','comments'];
 function sheet_() { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Entries'); }
 
 function doGet(e) {
@@ -503,6 +503,16 @@ function doPost(e) {
         .replace(/\s+/g, '')
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '');
+    }
+
+    function extractSizeDigits(rawSize) {
+      return String(rawSize || '').replace(/\D/g, '');
+    }
+
+    function buildSerialProductKey(product, size) {
+      const cleanProd = normalizeProductKey(product);
+      const digits = extractSizeDigits(size);
+      return digits ? `${cleanProd}${digits}` : cleanProd;
     }
 
     function normalizeSectionKey(raw) {
@@ -861,6 +871,7 @@ function doPost(e) {
       thresholdsOpen: false,
       lastSummaryModel: null,
       expandedEntryIds: {},
+      selectedEntryIds: {},
       formDraft: null,
       selectedSerialDefects: {},
       syncQueue: [],
@@ -908,6 +919,7 @@ function doPost(e) {
         ts: raw.ts || new Date().toISOString(),
         inspector: String(raw.inspector || '').trim().toUpperCase(),
         product: normalizeProductKey(raw.product),
+        size: String(raw.size || '').trim().toUpperCase(),
         style: String(raw.style || '').trim(),
         date: String(raw.date || getLocalDateString(0)),
         section: String(raw.section || 'Cutting').trim(),
@@ -1088,6 +1100,11 @@ function doPost(e) {
       } catch (e) {
         console.error(e);
       }
+    }
+
+    function isMasterAdmin() {
+      const id = String(state.inspectorId || '').toUpperCase();
+      return id === 'SF-10001' || id === 'MASTER-ADMIN';
     }
 
     function completeSignIn(inspectorId, silent = false) {
@@ -1284,19 +1301,26 @@ function doPost(e) {
     /*************************************************************************
      * 5. DATA ENTRY VIEW (SERIAL GENERATION, DEFECT TAGGING & RECENT LOGS)
      *************************************************************************/
-    function getNextSerialRange(product, section, pairs, excludeEntryId = null) {
+    function getNextSerialRange(product, section, pairs, excludeEntryId = null, size = '', process = '') {
       const cleanProd = normalizeProductKey(product);
+      const serialKey = buildSerialProductKey(cleanProd, size);
       const cleanSecKey = normalizeSectionKey(section);
+      const cleanProcKey = normalizeSectionKey(process);
       const count = Math.max(0, Math.floor(Number(pairs) || 0));
       if (!cleanProd || !cleanSecKey || count < 1) {
-        return { start: 1, end: 0, padWidth: 3, serials: [], collisionDetected: false };
+        return { start: 1, end: 0, padWidth: 3, serials: [], collisionDetected: false, serialKey };
       }
 
       let maxEnd = 0;
       const existingRanges = [];
       state.entries.forEach(e => {
         if (excludeEntryId && e.id === excludeEntryId) return;
-        if (normalizeProductKey(e.product) === cleanProd && normalizeSectionKey(e.section) === cleanSecKey) {
+        if (
+          normalizeProductKey(e.product) === cleanProd &&
+          extractSizeDigits(e.size) === extractSizeDigits(size) &&
+          normalizeSectionKey(e.section) === cleanSecKey &&
+          (!cleanProcKey || normalizeSectionKey(e.process) === cleanProcKey)
+        ) {
           const eStart = Math.max(1, Number(e.serialStart) || 1);
           const eEnd = Math.max(eStart, Number(e.serialEnd) || eStart);
           existingRanges.push({ start: eStart, end: eEnd });
@@ -1311,9 +1335,9 @@ function doPost(e) {
 
       const serials = [];
       for (let i = start; i <= end; i++) {
-        serials.push(`${cleanProd}-${String(i).padStart(padWidth, '0')}`);
+        serials.push(`${serialKey}-${String(i).padStart(padWidth, '0')}`);
       }
-      return { start, end, padWidth, serials, collisionDetected };
+      return { start, end, padWidth, serials, collisionDetected, serialKey };
     }
 
     function readEntryFormValues() {
@@ -1321,6 +1345,7 @@ function doPost(e) {
       if (!form) return state.formDraft;
       return {
         product: document.getElementById('f-product')?.value ?? '',
+        size: document.getElementById('f-size')?.value ?? '',
         style: document.getElementById('f-style')?.value ?? '',
         date: document.getElementById('f-date')?.value ?? getLocalDateString(0),
         section: document.getElementById('f-section')?.value ?? (state.settings.sections[0] || 'Cutting'),
@@ -1419,6 +1444,7 @@ function doPost(e) {
       const editingEntry = state.editingId ? state.entries.find(e => e.id === state.editingId) : null;
       const d = savedDraft || editingEntry || {
         product: '',
+        size: '',
         style: '',
         date: getLocalDateString(0),
         section: state.settings.sections[0] || 'Cutting',
@@ -1456,16 +1482,24 @@ function doPost(e) {
             <form id="production-entry-form" novalidate class="space-y-6">
               <div>
                 <h4 class="text-xs font-bold uppercase tracking-wider text-[#86868B] mb-3">Product & Stage Information</h4>
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                   <div>
                     <label for="f-product" class="block text-xs font-semibold mb-1.5">Product ID (SKU) *</label>
-                    <input id="f-product" type="text" list="order-sku-list" value="${escapeHtml(d.product)}" placeholder="203-0926-DBN45"
+                    <input id="f-product" type="text" list="order-sku-list" value="${escapeHtml(d.product)}" placeholder="204-0926-DBN"
                       oninput="handleEntryFormLiveChange()"
                       class="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F5F7] dark:bg-[#2C2C2E] border border-transparent focus:border-blue-500 outline-none font-mono text-sm uppercase" />
                     <datalist id="order-sku-list">
                       ${state.orders.map(o => `<option value="${escapeHtml(o.product)}">${escapeHtml(o.style)} (${o.targetPairs} pairs)</option>`).join('')}
                     </datalist>
                     <p id="err-product" class="hidden text-xs text-red-500 mt-1 font-medium"></p>
+                  </div>
+
+                  <div>
+                    <label for="f-size" class="block text-xs font-semibold mb-1.5">Size *</label>
+                    <input id="f-size" type="text" value="${escapeHtml(d.size || '')}" placeholder="S-45"
+                      oninput="handleEntryFormLiveChange()"
+                      class="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F5F7] dark:bg-[#2C2C2E] border border-transparent focus:border-blue-500 outline-none font-mono text-sm uppercase" />
+                    <p id="err-size" class="hidden text-xs text-red-500 mt-1 font-medium"></p>
                   </div>
 
                   <div>
@@ -1629,6 +1663,13 @@ function doPost(e) {
               </div>
             </div>
             <div id="record-filter-banner"></div>
+            <div id="bulk-delete-bar" class="hidden flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-red-500/10 border border-red-500/20">
+              <span id="bulk-delete-count" class="text-xs font-bold text-red-600 dark:text-red-400">0 selected</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="clearBulkSelection()" class="px-3 py-1.5 rounded-xl bg-white dark:bg-[#1C1C1E] text-xs font-semibold cursor-pointer">Clear</button>
+                <button type="button" onclick="promptBulkDeleteEntries()" class="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer">Delete Selected (UI + Sheet)</button>
+              </div>
+            </div>
             <div id="recent-entries-list" class="space-y-3"></div>
           </section>
         </div>
@@ -1717,7 +1758,9 @@ function doPost(e) {
 
     function updateSerialPreviewAndTagger() {
       const prod = (document.getElementById('f-product')?.value || '').trim().toUpperCase();
+      const size = (document.getElementById('f-size')?.value || '').trim().toUpperCase();
       const sec = document.getElementById('f-section')?.value || '';
+      const proc = document.getElementById('f-process')?.value || '';
       const pairs = parseInt(document.getElementById('f-pairs')?.value || '0', 10);
       const dl = document.getElementById('f-dl')?.value || '';
       const dr = document.getElementById('f-dr')?.value || '';
@@ -1727,7 +1770,7 @@ function doPost(e) {
       if (!banner || !tagger) return;
 
       const conv = prod ? validateSerialConvention(prod) : { valid: true, warnings: [] };
-      const seq = getNextSerialRange(prod, sec, pairs, state.editingId);
+      const seq = getNextSerialRange(prod, sec, pairs, state.editingId, size, proc);
       if (seq.serials.length > 0) {
         const first = seq.serials[0];
         const last = seq.serials[seq.serials.length - 1];
@@ -1768,15 +1811,22 @@ function doPost(e) {
             <div class="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
               ${previewSerials.map(ser => {
                 const tag = state.selectedSerialDefects[ser];
+                const sideVal = tag ? tag.side : '';
                 return `
-                  <button type="button" onclick="toggleSerialDefectTag('${escapeHtml(ser)}')"
-                    class="px-2.5 py-1 rounded-lg font-mono text-[11px] font-semibold border transition cursor-pointer ${
-                      tag
-                        ? 'bg-red-600 text-white border-red-600'
-                        : 'bg-white dark:bg-[#1C1C1E] border-black/10 dark:border-white/10 hover:border-red-400'
-                    }">
-                    ${escapeHtml(ser)}${tag ? ` (${tag.side[0]}:${tag.code})` : ''}
-                  </button>
+                  <div class="inline-flex items-center gap-1 px-2 py-1 rounded-lg font-mono text-[11px] border transition ${
+                    tag
+                      ? 'bg-red-600/10 text-red-700 dark:text-red-300 border-red-500/40 font-bold'
+                      : 'bg-white dark:bg-[#1C1C1E] border-black/10 dark:border-white/10'
+                  }">
+                    <span>${escapeHtml(ser)}</span>
+                    <select onchange="setSerialDefectSide('${escapeHtml(ser)}', this.value)"
+                      class="bg-transparent text-[11px] font-sans font-semibold outline-none cursor-pointer">
+                      <option value="" ${!sideVal ? 'selected' : ''}>Clean</option>
+                      <option value="Left" ${sideVal === 'Left' ? 'selected' : ''}>Left</option>
+                      <option value="Right" ${sideVal === 'Right' ? 'selected' : ''}>Right</option>
+                      <option value="Both" ${sideVal === 'Both' ? 'selected' : ''}>Both</option>
+                    </select>
+                  </div>
                 `;
               }).join('')}
             </div>
@@ -1786,6 +1836,19 @@ function doPost(e) {
       } else {
         tagger.innerHTML = '';
       }
+    }
+
+    function setSerialDefectSide(serial, side) {
+      const dl = document.getElementById('f-dl')?.value || '';
+      const dr = document.getElementById('f-dr')?.value || '';
+      if (!side) {
+        delete state.selectedSerialDefects[serial];
+      } else {
+        const code = side === 'Left' ? (dl || dr) : side === 'Right' ? (dr || dl) : (dl || dr);
+        state.selectedSerialDefects[serial] = { serial, side, code };
+      }
+      updateSerialPreviewAndTagger();
+      saveDraftToStorage();
     }
 
     function toggleSerialDefectTag(serial) {
@@ -1807,13 +1870,14 @@ function doPost(e) {
 
     function handleEntryFormSubmit(e) {
       e.preventDefault();
-      const fields = ['product', 'style', 'date', 'section', 'process', 'operator', 'machine', 'pairs'];
+      const fields = ['product', 'size', 'style', 'date', 'section', 'process', 'operator', 'machine', 'pairs'];
       fields.forEach(f => {
         const el = document.getElementById(`err-${f}`);
         if (el) el.classList.add('hidden');
       });
 
       const product = normalizeProductKey(document.getElementById('f-product').value);
+      const size = document.getElementById('f-size').value.trim().toUpperCase();
       const style = document.getElementById('f-style').value.trim();
       const date = document.getElementById('f-date').value;
       const section = document.getElementById('f-section').value;
@@ -1840,6 +1904,9 @@ function doPost(e) {
       if (!convCheck.valid) {
         fail('product', convCheck.message);
       }
+      if (!/^S-\d{2,3}$/.test(size)) {
+        fail('size', 'Use format S-XX (e.g., S-45, S-37).');
+      }
       if (style.length < 2 || style.length > 40) {
         fail('style', 'Style must be 2 to 40 characters.');
       }
@@ -1864,7 +1931,7 @@ function doPost(e) {
         return;
       }
 
-      const seq = getNextSerialRange(product, section, pairs, state.editingId);
+      const seq = getNextSerialRange(product, section, pairs, state.editingId, size, process);
       const validSerialSet = new Set(seq.serials);
       const serialDefects = Object.values(state.selectedSerialDefects).filter(sd => validSerialSet.has(sd.serial));
 
@@ -1873,6 +1940,7 @@ function doPost(e) {
         ts: new Date().toISOString(),
         inspector: state.inspectorId,
         product,
+        size,
         style,
         date,
         section,
@@ -1901,9 +1969,10 @@ function doPost(e) {
       submitBtn.textContent = state.editingId ? 'Save Changes' : 'Save Entry';
       submitBtn.className = 'min-h-[44px] px-6 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm shadow-sm transition cursor-pointer';
 
+      const serialKey = buildSerialProductKey(entry.product, entry.size);
       const padW = Math.max(3, String(entry.serialEnd).length);
-      const firstSer = formatSerialCode(entry.product, entry.serialStart, padW);
-      const lastSer = formatSerialCode(entry.product, entry.serialEnd, padW);
+      const firstSer = formatSerialCode(serialKey, entry.serialStart, padW);
+      const lastSer = formatSerialCode(serialKey, entry.serialEnd, padW);
 
       body.innerHTML = `
         <dl class="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
@@ -1919,11 +1988,11 @@ function doPost(e) {
       `;
 
       submitBtn.onclick = () => {
-        const liveSeq = getNextSerialRange(entry.product, entry.section, entry.pairs, state.editingId);
+        const liveSeq = getNextSerialRange(entry.product, entry.section, entry.pairs, state.editingId, entry.size, entry.process);
         if (liveSeq.start !== entry.serialStart || liveSeq.end !== entry.serialEnd) {
           entry.serialStart = liveSeq.start;
           entry.serialEnd = liveSeq.end;
-          showToast(`Serial range rebased to ${formatSerialCode(entry.product, liveSeq.start, liveSeq.padWidth)}\u2013${formatSerialCode(entry.product, liveSeq.end, liveSeq.padWidth)} to prevent collision`, 'info');
+          showToast(`Serial range rebased to ${formatSerialCode(liveSeq.serialKey, liveSeq.start, liveSeq.padWidth)}\u2013${formatSerialCode(liveSeq.serialKey, liveSeq.end, liveSeq.padWidth)} to prevent collision`, 'info');
         }
         if (state.editingId) {
           const idx = state.entries.findIndex(x => x.id === state.editingId);
@@ -1977,11 +2046,21 @@ function doPost(e) {
         return;
       }
 
+      const procCounters = {};
+      const seqByEntryId = {};
+      [...filteredEntries].sort((a, b) => String(a.ts).localeCompare(String(b.ts))).forEach(e => {
+        const pKey = `${normalizeSectionKey(e.section)}__${normalizeSectionKey(e.process)}`;
+        procCounters[pKey] = (procCounters[pKey] || 0) + 1;
+        seqByEntryId[e.id] = procCounters[pKey];
+      });
+      updateBulkDeleteBar();
+
       listEl.innerHTML = filteredEntries.slice(0, rf ? 100 : 25).map(entry => {
         const isExpanded = !!state.expandedEntryIds[entry.id];
+        const serialKey = buildSerialProductKey(entry.product, entry.size);
         const padW = Math.max(3, String(entry.serialEnd).length);
-        const firstSer = formatSerialCode(entry.product, entry.serialStart, padW);
-        const lastSer = formatSerialCode(entry.product, entry.serialEnd, padW);
+        const firstSer = formatSerialCode(serialKey, entry.serialStart, padW);
+        const lastSer = formatSerialCode(serialKey, entry.serialEnd, padW);
         const inspectorBadge = (entry.inspector || 'UNKNOWN').toUpperCase();
         const defMap = {};
         (entry.serialDefects || []).forEach(sd => {
@@ -1992,7 +2071,7 @@ function doPost(e) {
         if (isExpanded) {
           const pills = [];
           for (let i = entry.serialStart; i <= entry.serialEnd; i++) {
-            const sCode = formatSerialCode(entry.product, i, padW);
+            const sCode = formatSerialCode(serialKey, i, padW);
             const def = defMap[sCode];
             pills.push(`
               <span class="px-2 py-0.5 rounded-md font-mono text-[11px] ${
@@ -2014,9 +2093,14 @@ function doPost(e) {
         return `
           <div class="p-4 rounded-2xl bg-[#F5F5F7] dark:bg-[#2C2C2E]/80 border border-black/5 dark:border-white/10">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div class="space-y-0.5">
+              <div class="flex items-start gap-2.5">
+                <input type="checkbox" ${state.selectedEntryIds[entry.id] ? 'checked' : ''}
+                  onchange="toggleBulkEntrySelect('${escapeHtml(entry.id)}', this.checked)"
+                  class="mt-1 w-4 h-4 accent-red-600 cursor-pointer shrink-0" aria-label="Select entry for bulk delete" />
+                <div class="space-y-0.5">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-mono text-sm font-bold text-blue-600 dark:text-blue-400">${escapeHtml(entry.product)}</span>
+                  <span class="px-2 py-0.5 rounded-md bg-blue-600 text-white font-mono text-[11px] font-bold">#${seqByEntryId[entry.id] || 1}</span>
+                  <span class="font-mono text-sm font-bold text-blue-600 dark:text-blue-400">${escapeHtml(entry.product)}${entry.size ? ` (${escapeHtml(entry.size)})` : ''}</span>
                   <span class="px-2 py-0.5 rounded-md bg-white dark:bg-[#1C1C1E] text-[11px] font-bold">${escapeHtml(entry.section)}</span>
                   <span class="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-mono text-[11px] font-bold" title="Logged by Inspector">${escapeHtml(inspectorBadge)}</span>
                   <span class="font-mono text-xs font-bold">${entry.pairs} pairs</span>
@@ -2036,10 +2120,16 @@ function doPost(e) {
                   class="px-3 py-1.5 rounded-xl bg-white dark:bg-[#1C1C1E] text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer">
                   Edit
                 </button>
+                <button type="button" onclick="removeEntryUIOnly('${escapeHtml(entry.id)}')"
+                  class="px-3 py-1.5 rounded-xl bg-amber-500/10 text-xs font-semibold text-amber-700 dark:text-amber-300 cursor-pointer"
+                  title="Removes from interface only; keeps row in Google Sheets">
+                  Remove (UI Only)
+                </button>
                 <button type="button" onclick="promptDeleteEntry('${escapeHtml(entry.id)}')"
                   class="px-3 py-1.5 rounded-xl bg-red-500/10 text-xs font-semibold text-red-600 dark:text-red-400 cursor-pointer">
-                  Delete
+                  Delete (UI + Sheet)
                 </button>
+              </div>
               </div>
             </div>
             ${serialPillsHTML}
@@ -2113,6 +2203,75 @@ function doPost(e) {
         closeConfirmModal();
         renderActiveView();
         showToast('Entry and generated serials deleted', 'info');
+      };
+
+      modal.classList.remove('hidden');
+    }
+
+    function toggleBulkEntrySelect(id, checked) {
+      if (checked) state.selectedEntryIds[id] = true;
+      else delete state.selectedEntryIds[id];
+      updateBulkDeleteBar();
+    }
+
+    function clearBulkSelection() {
+      state.selectedEntryIds = {};
+      updateBulkDeleteBar();
+      renderRecentEntriesList();
+    }
+
+    function updateBulkDeleteBar() {
+      const bar = document.getElementById('bulk-delete-bar');
+      const cnt = document.getElementById('bulk-delete-count');
+      const n = Object.keys(state.selectedEntryIds).length;
+      if (!bar || !cnt) return;
+      bar.classList.toggle('hidden', n === 0);
+      cnt.textContent = `${n} entr${n === 1 ? 'y' : 'ies'} selected`;
+    }
+
+    function removeEntryUIOnly(id) {
+      state.deletedIds[id] = Date.now();
+      state.entries = state.entries.filter(e => e.id !== id);
+      delete state.selectedEntryIds[id];
+      saveEntriesToLocal();
+      renderActiveView();
+      showToast('Removed from interface only (kept in Google Sheet)', 'info');
+    }
+
+    function promptBulkDeleteEntries() {
+      const ids = Object.keys(state.selectedEntryIds);
+      if (!ids.length) return;
+      const modal = document.getElementById('confirm-modal');
+      const title = document.getElementById('confirm-modal-title');
+      const body = document.getElementById('confirm-modal-body');
+      const submitBtn = document.getElementById('confirm-submit-btn');
+
+      title.textContent = `Delete ${ids.length} Selected Entries?`;
+      submitBtn.textContent = 'Delete All Selected';
+      submitBtn.className = 'min-h-[44px] px-6 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-sm shadow-sm transition cursor-pointer';
+      body.innerHTML = `<p class="text-sm text-[#424245] dark:text-[#AEAEB2]">This will delete <strong>${ids.length}</strong> entries and their automatically generated serial numbers from both the interface and Google Sheets.</p>`;
+
+      submitBtn.onclick = () => {
+        const idSet = new Set(ids);
+        const targets = state.entries.filter(e => idSet.has(e.id));
+        targets.forEach(t => {
+          state.deletedIds[t.id] = Date.now();
+          enqueueSheetSync({
+            action: 'delete',
+            id: t.id,
+            product: t.product,
+            size: t.size || '',
+            section: t.section,
+            serial_start: t.serialStart,
+            serial_end: t.serialEnd
+          });
+        });
+        state.entries = state.entries.filter(e => !idSet.has(e.id));
+        state.selectedEntryIds = {};
+        saveEntriesToLocal();
+        closeConfirmModal();
+        renderActiveView();
+        showToast(`Deleted ${targets.length} entries from UI & Google Sheet`, 'info');
       };
 
       modal.classList.remove('hidden');
@@ -2597,6 +2756,26 @@ function doPost(e) {
         : (e.dl ? 1 : 0) + (e.dr ? 1 : 0);
     }
 
+    function calcSectionRuleOutput(rows, sectionName) {
+      const secKey = normalizeSectionKey(sectionName);
+      const procTotals = {};
+      const procOrder = [];
+      rows.forEach(e => {
+        const pName = String(e.process || 'Unspecified').trim();
+        const pKey = normalizeSectionKey(pName);
+        if (!(pKey in procTotals)) {
+          procTotals[pKey] = 0;
+          procOrder.push(pKey);
+        }
+        procTotals[pKey] += Math.max(0, Math.floor(Number(e.pairs) || 0));
+      });
+      const vals = procOrder.map(k => procTotals[k]);
+      if (!vals.length) return 0;
+      if (secKey === 'cutting') return Math.min(...vals);
+      if (secKey === 'stitching') return vals[vals.length - 1];
+      return vals.reduce((a, b) => a + b, 0);
+    }
+
     function calcTrueOutputPairs(rows) {
       const byId = new Map();
       rows.forEach(e => byId.set(e.id, e));
@@ -3061,6 +3240,10 @@ function doPost(e) {
               <button type="button" onclick="exportSummaryCSV()"
                 class="min-h-[38px] px-3.5 rounded-xl bg-[#F5F5F7] dark:bg-[#2C2C2E] hover:bg-blue-50 dark:hover:bg-blue-500/10 hover:text-blue-600 text-xs font-semibold transition cursor-pointer">
                 \u2b07 Export Summary CSV
+              </button>
+              <button type="button" onclick="downloadMasterSheetRawCSV()"
+                class="min-h-[38px] px-3.5 rounded-xl bg-[#F5F5F7] dark:bg-[#2C2C2E] hover:bg-blue-50 dark:hover:bg-blue-500/10 hover:text-blue-600 text-xs font-semibold transition cursor-pointer">
+                \u2b07 Download Raw Master Sheet (CSV)
               </button>
               <button type="button" onclick="printSummarySnapshot()"
                 class="min-h-[38px] px-3.5 rounded-xl bg-[#F5F5F7] dark:bg-[#2C2C2E] hover:bg-blue-50 dark:hover:bg-blue-500/10 hover:text-blue-600 text-xs font-semibold transition cursor-pointer">
@@ -3869,9 +4052,10 @@ function doPost(e) {
 
       const dailyBySection = state.settings.sections.map(sec => {
         const rows = dayEntries.filter(e => e.section === sec);
-        const stats = calcMetricsForRows(rows);
-        const sharePct = loggedDayPairs > 0 ? ((stats.pairs / loggedDayPairs) * 100).toFixed(1) : '0.0';
-        return { section: sec, ...stats, sharePct };
+        const stats = calcMetricsForRows(rows, true);
+        const rulePairs = calcSectionRuleOutput(rows, sec);
+        const sharePct = loggedDayPairs > 0 ? ((rulePairs / loggedDayPairs) * 100).toFixed(1) : '0.0';
+        return { section: sec, ...stats, pairs: rulePairs, sharePct };
       });
       const maxDailySecPairs = Math.max(...dailyBySection.map(s => s.pairs), 1);
 
@@ -4678,7 +4862,7 @@ function doPost(e) {
     }
 
     function buildCSVString() {
-      const headers = ['id', 'ts', 'inspector', 'product', 'style', 'date', 'section', 'process', 'operator', 'machine', 'pairs', 'serial_start', 'serial_end', 'dl', 'dr', 'serial_defects', 'comments'];
+      const headers = ['id', 'ts', 'inspector', 'product', 'size', 'style', 'date', 'section', 'process', 'operator', 'machine', 'pairs', 'serial_start', 'serial_end', 'dl', 'dr', 'serial_defects', 'comments'];
       const escapeCSV = (val) => {
         const str = String(val ?? '');
         if (str.includes(',') || str.includes('"') || str.includes('\n')) {
@@ -4687,7 +4871,7 @@ function doPost(e) {
         return str;
       };
       const rows = state.entries.map(e => [
-        e.id, e.ts, e.inspector, e.product, e.style, e.date, e.section, e.process,
+        e.id, e.ts, e.inspector, e.product, e.size || '', e.style, e.date, e.section, e.process,
         e.operator, e.machine, e.pairs, e.serialStart, e.serialEnd, e.dl, e.dr,
         JSON.stringify(e.serialDefects || []), e.comments
       ].map(escapeCSV).join(','));
@@ -4703,6 +4887,12 @@ function doPost(e) {
       document.execCommand('copy');
       document.body.removeChild(ta);
       showToast('CSV copied to clipboard', 'success');
+    }
+
+    function downloadMasterSheetRawCSV() {
+      const csv = buildCSVString();
+      triggerDownload(`soletrack_master_raw_${getLocalDateString(0)}.csv`, csv, 'text/csv;charset=utf-8;');
+      showToast('Raw Master Sheet downloaded (unmodified)', 'success');
     }
 
     function downloadCSV() {
